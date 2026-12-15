@@ -90,7 +90,18 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc sign so macOS Accessibility & local execution work smoothly
-codesign --force --deep --sign - "${APP_DIR}" >/dev/null 2>&1 || true
+# Sign with a stable Apple Development identity if available so macOS Accessibility (TCC)
+# permissions persist across rebuilds; fall back to ad-hoc signing otherwise.
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [[ -z "${SIGN_IDENTITY}" ]]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development/ {print $2; exit}')"
+fi
+if [[ -n "${SIGN_IDENTITY}" ]]; then
+  echo "Signing with identity: ${SIGN_IDENTITY}"
+  codesign --force --deep --options runtime --sign "${SIGN_IDENTITY}" "${APP_DIR}"
+else
+  echo "No Apple Development identity found; using ad-hoc signing."
+  codesign --force --deep --sign - "${APP_DIR}" >/dev/null 2>&1 || true
+fi
 
 echo "Built: ${APP_DIR}"

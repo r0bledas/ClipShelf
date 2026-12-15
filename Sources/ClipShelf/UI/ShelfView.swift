@@ -32,6 +32,7 @@ struct ShelfView: View {
     let onQuit: () -> Void
 
     @FocusState private var searchFieldFocused: Bool
+    @FocusState private var pinboardNameFocused: Bool
     @State private var showingNewPinboardPopover = false
     @State private var newPinboardName = ""
     @State private var newPinboardColor = PinboardPalette.colors[0].hex
@@ -288,12 +289,10 @@ struct ShelfView: View {
             Text("New Pinboard")
                 .font(.headline)
 
-            TextField("Name", text: $newPinboardName)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 210)
-                .onSubmit {
-                    submitNewPinboard()
-                }
+            AutoFocusTextField(placeholder: "Name", text: $newPinboardName) {
+                submitNewPinboard()
+            }
+            .frame(width: 210, height: 22)
 
             HStack(spacing: 8) {
                 ForEach(PinboardPalette.colors, id: \.hex) { option in
@@ -470,5 +469,68 @@ private final class MenuActionHandler: NSObject {
 
     @objc private func invoke() {
         action()
+    }
+}
+
+/// Native AppKit `NSTextField` that reliably grabs key focus inside a macOS popover
+/// even when hosted on a `.nonactivatingPanel`.
+private struct AutoFocusTextField: NSViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    let onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> FocusGrabbingNSTextField {
+        let tf = FocusGrabbingNSTextField()
+        tf.placeholderString = placeholder
+        tf.bezelStyle = .roundedBezel
+        tf.isBezeled = true
+        tf.drawsBackground = true
+        tf.font = .systemFont(ofSize: 13)
+        tf.delegate = context.coordinator
+        tf.target = context.coordinator
+        tf.action = #selector(Coordinator.handleSubmit)
+        return tf
+    }
+
+    func updateNSView(_ nsView: FocusGrabbingNSTextField, context: Context) {
+        context.coordinator.parent = self
+        if nsView.stringValue != text {
+            nsView.stringValue = text
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: AutoFocusTextField
+        init(_ parent: AutoFocusTextField) { self.parent = parent }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let tf = obj.object as? NSTextField else { return }
+            if parent.text != tf.stringValue {
+                parent.text = tf.stringValue
+            }
+        }
+
+        @objc func handleSubmit() {
+            parent.onSubmit()
+        }
+    }
+}
+
+private final class FocusGrabbingNSTextField: NSTextField {
+    private var didGrabFocus = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard !didGrabFocus, let win = window else { return }
+        didGrabFocus = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self, weak win] in
+            guard let self, let win else { return }
+            win.makeKeyAndOrderFront(nil)
+            win.makeFirstResponder(self)
+        }
     }
 }

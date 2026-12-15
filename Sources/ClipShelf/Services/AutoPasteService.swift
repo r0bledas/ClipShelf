@@ -8,6 +8,8 @@ import Foundation
 public final class AutoPasteService {
     public static let shared = AutoPasteService()
 
+    private var hasPromptedAccessibilityThisSession = false
+
     private init() {}
 
     public func isAccessibilityTrusted(promptIfNeeded: Bool = false) -> Bool {
@@ -44,18 +46,43 @@ public final class AutoPasteService {
         case .image:
             if let filename = item.imageFilename {
                 let url = storage.blobURL(for: filename)
-                if let image = NSImage(contentsOf: url), let tiff = image.tiffRepresentation {
-                    pb.setData(tiff, forType: .tiff)
-                    if let png = try? Data(contentsOf: url) {
-                        pb.setData(png, forType: .png)
+                if let png = try? Data(contentsOf: url) {
+                    pb.setData(png, forType: .png)
+                    if let image = NSImage(data: png), let tiff = image.tiffRepresentation {
+                        pb.setData(tiff, forType: .tiff)
                     }
+                } else if let image = NSImage(contentsOf: url), let tiff = image.tiffRepresentation {
+                    pb.setData(tiff, forType: .tiff)
                 }
             }
         case .file:
-            let urls = item.filePaths.map { URL(fileURLWithPath: $0) as NSURL }
-            pb.writeObjects(urls)
             if plainTextOnly {
                 pb.setString(item.filePaths.joined(separator: "\n"), forType: .string)
+            } else {
+                let urls = item.filePaths.map { URL(fileURLWithPath: $0) }
+                let nsURLs = urls.map { $0 as NSURL }
+                pb.writeObjects(nsURLs)
+
+                // Match Finder's pasteboard behavior: provide a plain-text fallback for text-only fields,
+                // and for single image files also provide image bytes so browsers/Electron apps paste the image.
+                if urls.count == 1, let singleURL = urls.first {
+                    let ext = singleURL.pathExtension.lowercased()
+                    let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif", "heic", "tiff", "bmp"]
+                    if imageExts.contains(ext), FileManager.default.fileExists(atPath: singleURL.path) {
+                        if ext == "png", let pngData = try? Data(contentsOf: singleURL) {
+                            pb.setData(pngData, forType: .png)
+                        } else if let img = NSImage(contentsOf: singleURL), let tiff = img.tiffRepresentation {
+                            if let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
+                                pb.setData(png, forType: .png)
+                            }
+                            pb.setData(tiff, forType: .tiff)
+                        }
+                    }
+                }
+                let fallbackNames = urls.map { $0.lastPathComponent }.joined(separator: "\n")
+                if !fallbackNames.isEmpty {
+                    pb.setString(fallbackNames, forType: .string)
+                }
             }
         }
 
@@ -78,22 +105,33 @@ public final class AutoPasteService {
         SoundEffectPlayer.shared.playPaste(enabled: soundEnabled)
         dismissShelf()
 
-        NSApp.deactivate()
-        targetApp?.activate(options: [])
+        // Because ShelfPanel is a `.nonactivatingPanel`, targetApp is usually already active!
+        // Only perform app activation handoff if targetApp actually lost active status.
+        let activeTarget = (targetApp?.isTerminated == false) ? targetApp : nil
+        if let activeTarget, !activeTarget.isActive {
+            if #available(macOS 14.0, *) {
+                NSApp.yieldActivation(to: activeTarget)
+            }
+            activeTarget.activate(options: [])
+        } else if activeTarget == nil {
+            NSApp.hide(nil)
+        }
 
-        guard isAccessibilityTrusted(promptIfNeeded: true) else {
+        let shouldPrompt = !hasPromptedAccessibilityThisSession
+        guard isAccessibilityTrusted(promptIfNeeded: shouldPrompt) else {
+            hasPromptedAccessibilityThisSession = true
             return
         }
 
-        // Fire ⌘V as soon as WindowServer confirms targetApp is active (with a short fallback timeout).
-        guard let targetApp, !targetApp.isActive else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+        // Fast path: targetApp is already active — fire ⌘V almost immediately (15ms) after orderOut.
+        guard let activeTarget, !activeTarget.isActive else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
                 Self.postCommandV()
             }
             return
         }
 
-        let targetPID = targetApp.processIdentifier
+        let targetPID = activeTarget.processIdentifier
         var didFire = false
         var observer: NSObjectProtocol?
 
@@ -104,7 +142,7 @@ public final class AutoPasteService {
                 NSWorkspace.shared.notificationCenter.removeObserver(obs)
                 observer = nil
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
                 Self.postCommandV()
             }
         }
@@ -120,13 +158,15 @@ public final class AutoPasteService {
             }
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
             fireOnce()
         }
     }
 
     private static func postCommandV() {
-        let source = CGEventSource(stateID: .hidSystemState)
+        // Use `.privateState` so live physical modifiers (e.g. Shift from Shift+Return or ⌘1..⌘9)
+        // never leak into the synthetic ⌘V chord.
+        let source = CGEventSource(stateID: .privateState)
         let keyV = CGKeyCode(kVK_ANSI_V)
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyV, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyV, keyDown: false) else {

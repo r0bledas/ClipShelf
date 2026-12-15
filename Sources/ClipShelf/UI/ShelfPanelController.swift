@@ -115,7 +115,6 @@ public final class ShelfPanelController {
         if reduceMotion {
             panel.setFrame(finalFrame, display: true)
             panel.alphaValue = 1
-            NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
         } else {
             let startFrame = NSRect(
@@ -126,7 +125,6 @@ public final class ShelfPanelController {
             )
             panel.setFrame(startFrame, display: true)
             panel.alphaValue = 0
-            NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
 
             NSAnimationContext.runAnimationGroup { ctx in
@@ -199,7 +197,7 @@ public final class ShelfPanelController {
         removeMonitors()
 
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.panel.isVisible else { return event }
+            guard let self, self.panel.isVisible, event.window === self.panel else { return event }
             return self.handleKeyDown(event) ? nil : event
         }
 
@@ -226,8 +224,26 @@ public final class ShelfPanelController {
     }
 
     private func handleKeyDown(_ event: NSEvent) -> Bool {
+        // When a popover (e.g. New Pinboard) is open, let it own all keystrokes instead of type-to-search.
+        if let children = panel.childWindows, !children.isEmpty {
+            return false
+        }
+
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let keyCode = Int(event.keyCode)
+
+        // Tab / Shift+Tab -> Cycle between Clipboard History (main) and Pinboards
+        if keyCode == kVK_Tab && !flags.contains(.command) && !flags.contains(.control) {
+            let tabs: [ShelfTab] = [.clipboard] + store.pinboards.map { .pinboard($0.id) }
+            if tabs.count > 1, let currentIndex = tabs.firstIndex(of: store.activeTab) {
+                let delta = flags.contains(.shift) ? -1 : 1
+                let nextIndex = (currentIndex + delta + tabs.count) % tabs.count
+                withAnimation(.easeOut(duration: 0.16)) {
+                    store.activeTab = tabs[nextIndex]
+                }
+            }
+            return true
+        }
 
         // Escape
         if keyCode == kVK_Escape {
@@ -250,6 +266,14 @@ public final class ShelfPanelController {
             hide()
             onOpenSettings()
             return true
+        }
+
+        // ⌘C -> Copy selected card to clipboard without pasting (unless editing search text)
+        if flags == .command && event.charactersIgnoringModifiers?.lowercased() == "c" {
+            if !(panel.firstResponder is NSTextView), let item = store.selectedItem {
+                copyOnly(item)
+                return true
+            }
         }
 
         // ⌘1 .. ⌘9 -> Instant paste slot 1..9

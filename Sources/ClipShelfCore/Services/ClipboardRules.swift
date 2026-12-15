@@ -22,6 +22,10 @@ public enum ClipboardRules {
         sourceBundleID: String?,
         settings: AppSettings
     ) -> Bool {
+        if pasteboardTypes.contains("com.clipshelf.internal") {
+            return true
+        }
+
         if settings.isPaused {
             return true
         }
